@@ -1,0 +1,264 @@
+name: Build Pure LineageOS Peridot Kernel (KSU-Next + SuSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineage_branch:
+        description: "LineageOS kernel branch (e.g. lineage-24.0)"
+        required: true
+        default: "lineage-24.0"
+      lineage_commit:
+        description: "Exact LineageOS kernel commit (leave empty for latest HEAD)"
+        required: false
+        default: "3e8a8881854c"
+      susfs_branch:
+        description: "pershoot/susfs4ksu branch"
+        required: true
+        default: "gki-android14-6.1-lts-dev"
+      ksun_branch:
+        description: "pershoot/KernelSU-Next branch"
+        required: true
+        default: "dev-susfs"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libssl-dev lld llvm python3 rsync tar unzip xz-utils zip zstd
+
+      - name: Setup Neutron Clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/clang"
+          cd "$HOME/clang"
+          CLANG_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst"
+          curl -fsSL "$CLANG_URL" -o neutron-clang.tar.zst
+          tar -I zstd -xf neutron-clang.tar.zst
+          rm -f neutron-clang.tar.zst
+          curl -fsSL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman" -o antman
+          chmod +x antman
+          for i in 1 2 3; do
+            ./antman --patch=glibc && break
+            [ "$i" = 3 ] && { echo "::error::antman glibc patch failed"; exit 1; }
+            sleep 15
+          done
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version
+
+      - name: Clone Official LineageOS Peridot Kernel Source
+        run: |
+          set -euo pipefail
+          BRANCH="${{ inputs.lineage_branch }}"
+          COMMIT="${{ inputs.lineage_commit }}"
+
+          if [ -n "$COMMIT" ]; then
+            git clone --branch "$BRANCH" --single-branch --filter=blob:none \
+              https://github.com/LineageOS/android_kernel_xiaomi_sm8635.git kernel
+            cd kernel
+            git checkout "$COMMIT"
+          else
+            git clone --depth=1 --branch "$BRANCH" --single-branch \
+              https://github.com/LineageOS/android_kernel_xiaomi_sm8635.git kernel
+            cd kernel
+          fi
+
+          STOCK_HASH="$(git rev-parse --short=12 HEAD)"
+          KVER="$(make -s kernelversion)"
+          echo "STOCK_HASH=${STOCK_HASH}" >> "$GITHUB_ENV"
+          echo "KVER=${KVER}" >> "$GITHUB_ENV"
+          echo "Checked out LineageOS kernel ${KVER}-g${STOCK_HASH}"
+
+      - name: Integrate KernelSU-Next (pershoot/dev-susfs)
+        run: |
+          set -euo pipefail
+          cd kernel
+          KSUN_BRANCH="${{ inputs.ksun_branch }}"
+          git clone --depth=1 --branch "$KSUN_BRANCH" \
+            https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          ln -sf "$(realpath --relative-to=drivers KernelSU-Next/kernel)" drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q "config KSU_SUSFS" drivers/kernelsu/Kconfig || {
+            echo "::error::KernelSU-Next missing KSU_SUSFS Kconfig!"
+            exit 1
+          }
+          KSUN_HASH="$(git -C KernelSU-Next rev-parse --short=8 HEAD)"
+          echo "KSUN_HASH=${KSUN_HASH}" >> "$GITHUB_ENV"
+
+      - name: Integrate SuSFS (pershoot/susfs4ksu)
+        run: |
+          set -euo pipefail
+          SUSFS_BRANCH="${{ inputs.susfs_branch }}"
+          git clone --depth=1 --branch "$SUSFS_BRANCH" \
+            https://gitlab.com/pershoot/susfs4ksu.git susfs4ksu
+
+          cp -v susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -v susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+
+          cd kernel
+          PATCH_FILE="../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+          if ! patch -p1 --forward --batch < "$PATCH_FILE"; then
+            echo "::error::SuSFS patch had rejected hunks! Showing .rej files below:"
+            find . -name "*.rej" -exec sh -c 'echo "=== {} ==="; cat "{}"' \;
+            exit 1
+          fi
+
+          # Remove protected exports if present (prevents vendor_dlkm module load issues)
+          rm -f android/abi_gki_protected_exports_aarch64 android/abi_gki_protected_exports_x86_64
+
+          SUSFS_VER="$(grep -E '^#define SUSFS_VERSION' include/linux/susfs.h | awk '{print $3}' | tr -d '"')"
+          echo "SUSFS_VER=${SUSFS_VER}" >> "$GITHUB_ENV"
+          echo "Applied SuSFS ${SUSFS_VER} cleanly!"
+
+      - name: Configure Pure Stock LineageOS Config + KSU-Next + SuSFS
+        run: |
+          set -euo pipefail
+          cd kernel
+
+          # Prevent scripts/setlocalversion from appending '+' or '-dirty'
+          touch .scmversion
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            gki_defconfig \
+            vendor/pineapple_GKI.config \
+            vendor/peridot_GKI.config
+
+          # Pin exact stock LineageOS vermagic (e.g. 6.1.182-g3e8a8881854c)
+          # so stock vendor_dlkm and system_dlkm modules load without mismatch
+          scripts/config --file out/.config \
+            --set-str LOCALVERSION "-g${STOCK_HASH}" \
+            --disable LOCALVERSION_AUTO \
+            --enable KSU \
+            --enable KSU_SUSFS \
+            --enable KSU_SUSFS_SUS_PATH \
+            --enable KSU_SUSFS_SUS_MOUNT \
+            --enable KSU_SUSFS_SUS_KSTAT \
+            --enable KSU_SUSFS_SPOOF_UNAME \
+            --enable KSU_SUSFS_ENABLE_LOG \
+            --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            --enable KSU_SUSFS_OPEN_REDIRECT \
+            --enable KSU_SUSFS_SUS_MAP \
+            --enable KSU_SUSFS_PRIORITY_UID_FILTER
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            olddefconfig
+
+          echo "=== Key Config Check ==="
+          grep -E "^(CONFIG_LOCALVERSION|CONFIG_MODVERSIONS|CONFIG_ANDROID_KABI|CONFIG_LTO_|CONFIG_KSU|CONFIG_KSU_SUSFS)" out/.config
+
+      - name: Compile Pure LineageOS Kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            LOCALVERSION="" \
+            Image
+
+      - name: Verify Kernel Banner, Vermagic, KSU-Next and SuSFS
+        run: |
+          set -euo pipefail
+          IMG="kernel/out/arch/arm64/boot/Image"
+          [ -s "$IMG" ] || { echo "::error::Kernel Image missing!"; exit 1; }
+
+          BANNER="$(strings "$IMG" | grep -m1 '^Linux version ')"
+          echo "Compiled banner: ${BANNER}"
+
+          EXPECTED="${KVER}-g${STOCK_HASH}"
+          if ! echo "$BANNER" | grep -q "Linux version ${EXPECTED} "; then
+            echo "::error::Expected vermagic '${EXPECTED}' not found in banner!"
+            exit 1
+          fi
+
+          strings "$IMG" | grep -qi "susfs" || { echo "::error::SuSFS strings missing from Image!"; exit 1; }
+          strings "$IMG" | grep -qi "kernelsu" || { echo "::error::KernelSU strings missing from Image!"; exit 1; }
+          echo "All verification checks PASSED: ${EXPECTED} + KSU-Next + SuSFS ${SUSFS_VER}"
+
+      - name: Package Flashable AnyKernel3 ZIP
+        run: |
+          set -euo pipefail
+          DATE="$(date +%Y%m%d)"
+          ZIPNAME="LineageOS-24.0-peridot-${KVER}-g${STOCK_HASH}-KSUN-${KSUN_HASH}-SuSFS-${SUSFS_VER}-${DATE}.zip"
+          echo "ZIPNAME=${ZIPNAME}" >> "$GITHUB_ENV"
+
+          mkdir -p ak3
+          curl -fsSL https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.tar.gz \
+            | tar -xz --strip-components=1 -C ak3
+
+          cat <<EOF > ak3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=Pure LineageOS ${KVER}-g${STOCK_HASH} + KSU-Next + SuSFS ${SUSFS_VER}
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=peridot
+          device.name2=peridot_global
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          block=boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          no_magisk_check=1;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          . tools/ak3-core.sh;
+
+          ## AnyKernel boot install
+          ui_print " ";
+          ui_print "Pure LineageOS ${KVER}-g${STOCK_HASH}";
+          ui_print "KernelSU-Next (${KSUN_HASH}) + SuSFS (${SUSFS_VER})";
+          ui_print " ";
+          split_boot;
+          flash_boot;
+          ## end boot install
+          EOF
+
+          # Remove leading indentation from heredoc
+          sed -i 's/^          //' ak3/anykernel.sh
+          bash -n ak3/anykernel.sh
+
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          cd ak3
+          zip -r9 "../${ZIPNAME}" . -x ".git*" "README.md" "LICENSE" > /dev/null
+          ls -lh "../${ZIPNAME}"
+
+      - name: Upload AnyKernel3 ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIPNAME }}
+          path: ${{ env.ZIPNAME }}
+          retention-days: 30
