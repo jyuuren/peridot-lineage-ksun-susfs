@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            bc bison build-essential cpio curl dwarves flex git kmod libelf-dev \
             libssl-dev lld llvm python3 rsync tar unzip xz-utils zip zstd
 
       - name: Setup Neutron Clang
