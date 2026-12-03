@@ -19,6 +19,11 @@ on:
         description: "pershoot/KernelSU-Next branch"
         required: true
         default: "dev-susfs"
+      enable_power_tweaks:
+        description: "Enable ABI-safe power + anti-bufferbloat net tweaks (WQ_POWER_EFFICIENT + RCU_LAZY + BBR + CAKE/fq_codel)"
+        type: boolean
+        required: true
+        default: true
 
 jobs:
   build:
@@ -156,6 +161,24 @@ jobs:
             --enable KSU_SUSFS_SUS_MAP \
             --enable KSU_SUSFS_PRIORITY_UID_FILTER
 
+          if [ "${{ inputs.enable_power_tweaks }}" = "true" ]; then
+            scripts/config --file out/.config \
+              --enable WQ_POWER_EFFICIENT_DEFAULT \
+              --disable RCU_LAZY_DEFAULT_OFF \
+              --enable TCP_CONG_ADVANCED \
+              --enable TCP_CONG_BBR \
+              --enable DEFAULT_BBR \
+              --set-str DEFAULT_TCP_CONG "bbr" \
+              --enable NET_SCH_CAKE \
+              --enable NET_SCH_FQ_PIE \
+              --enable NET_SCH_DEFAULT \
+              --disable DEFAULT_PFIFO_FAST \
+              --enable DEFAULT_FQ_CODEL \
+              --set-str DEFAULT_NET_SCH "fq_codel" \
+              --enable NET_ACT_CONNMARK \
+              --enable NET_ACT_CTINFO
+          fi
+
           make -j"$(nproc)" \
             O=out \
             ARCH=arm64 \
@@ -164,7 +187,7 @@ jobs:
             olddefconfig
 
           echo "=== Key Config Check ==="
-          grep -E "^(CONFIG_LOCALVERSION|CONFIG_MODVERSIONS|CONFIG_ANDROID_KABI|CONFIG_LTO_|CONFIG_KSU|CONFIG_KSU_SUSFS)" out/.config
+          grep -E "^(CONFIG_LOCALVERSION|CONFIG_MODVERSIONS|CONFIG_ANDROID_KABI|CONFIG_LTO_|CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_WQ_POWER_EFFICIENT|CONFIG_RCU_LAZY|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_CAKE|CONFIG_NET_SCH_FQ_PIE|CONFIG_NET_SCH_DEFAULT|CONFIG_DEFAULT_FQ_CODEL|CONFIG_DEFAULT_NET_SCH|CONFIG_NET_ACT_CONNMARK|CONFIG_NET_ACT_CTINFO)" out/.config
 
       - name: Compile Pure LineageOS Kernel Image
         run: |
